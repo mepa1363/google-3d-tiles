@@ -1,0 +1,96 @@
+# Add a team-scoped VERCEL_TOKEN Actions secret before merging.
+# The workflow must be merged to the default branch for scheduling/manual dispatch.
+# GitHub schedules are best effort and can start after 00:00 UTC.
+name: Weekly production release
+
+on:
+  schedule:
+    - cron: '0 0 * * 6'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: weekly-production-release
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    # Manual runs must use main, never an unreviewed branch.
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    steps:
+      # No checkout or local build: Vercel builds the pinned main commit using
+      # the project's existing root, dependencies and production environment.
+      - name: Release main to production (or skip unchanged scheduled runs)
+        uses: actions/github-script@v7
+        env:
+          VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+          VERCEL_TEAM_ID: team_62PtzFvpeeghHYiBrfCkIUq5
+          VERCEL_PROJECT_ID: prj_wLY7FeW6JUfgC1QiDz1yOeimOSGe
+        with:
+          retries: 0
+          script: |
+            const token = process.env.VERCEL_TOKEN;
+            if (!token) throw new Error('Add the VERCEL_TOKEN Actions secret before enabling scheduled releases.');
+            const projectId = process.env.VERCEL_PROJECT_ID;
+            const teamId = process.env.VERCEL_TEAM_ID;
+            const branch = 'main';
+            const { data: commit } = await github.rest.repos.getCommit({ ...context.repo, ref: branch });
+            const sha = commit.sha;
+            const api = async (path, options = {}) => {
+              const url = new URL(path, 'https://api.vercel.com');
+              url.searchParams.set('teamId', teamId);
+              const response = await fetch(url, {
+                ...options,
+                headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+                signal: AbortSignal.timeout(60000),
+              });
+              if (!response.ok) throw new Error(`Vercel API returned HTTP ${response.status}. Check token scope and project access.`);
+              return response.json();
+            };
+            const projectPath = `/v9/projects/${projectId}`;
+            const project = await api(projectPath);
+            if (project.accountId !== teamId || project.id !== projectId ||
+                project.link?.type !== 'github' || project.link.org !== context.repo.owner ||
+                project.link.repo !== context.repo.repo || project.link.productionBranch !== branch) {
+              throw new Error('Project team, repository or production branch does not match this workflow.');
+            }
+            const production = project.targets?.production;
+            const deployedSha = production?.meta?.releaseCommitSha || production?.meta?.githubCommitSha;
+            if (context.eventName === 'schedule' && production?.readyState === 'READY' && deployedSha === sha) {
+              core.info(`Production already serves ${sha}; skipping the scheduled build.`);
+              await core.summary.addHeading('Production release skipped').addRaw('No new commits since the current production release.').write();
+              return;
+            }
+            // Never retry this POST automatically: a timeout can still have created a deployment.
+            const deployment = await api(`/v13/deployments?forceNew=${context.eventName === 'workflow_dispatch' ? '1' : '0'}`, {
+              method: 'POST',
+              body: JSON.stringify({
+                name: project.name,
+                project: projectId,
+                target: 'production',
+                gitSource: { type: 'github', repoId: project.link.repoId, ref: branch, sha },
+                meta: { releaseCommitSha: sha },
+              }),
+            });
+            if (!deployment.id) throw new Error('Vercel did not return a deployment ID. Inspect deployments before retrying.');
+            core.info(`Waiting for deployment ${deployment.id} of ${sha}.`);
+            for (let attempt = 0; attempt < 160; attempt++) {
+              const state = await api(`/v13/deployments/${deployment.id}`);
+              if (['ERROR', 'CANCELED', 'BLOCKED'].includes(state.readyState)) {
+                throw new Error(`Deployment ${deployment.id} ended with ${state.readyState}. Inspect its build logs in Vercel.`);
+              }
+              if (state.readyState === 'READY') {
+                const current = await api(projectPath);
+                if (current.targets?.production?.id === deployment.id && state.readySubstate === 'PROMOTED') {
+                  core.info(`Production now serves deployment ${deployment.id}.`);
+                  await core.summary.addHeading('Production released').addRaw(`Commit: ${sha}\n\nDeployment: ${deployment.id}`).write();
+                  return;
+                }
+              }
+              await new Promise(resolve => setTimeout(resolve, 15000));
+            }
+            throw new Error(`Timed out waiting for production promotion of ${deployment.id}. The deployment may still be running; inspect it before retrying.`);
